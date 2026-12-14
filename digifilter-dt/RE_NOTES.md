@@ -614,3 +614,20 @@ damping-off copy, the cache checks and the table interpolation); `.bss` 9832 →
 fbsat), `ob1_fbsat_table.h` + `tools/gen_ob1_fbsat.py` (generator),
 `tests/df_bench.py` (OB RESO fix + cycle column), `tests/comb_equivalence.py`,
 `tests/ob1_table_accuracy.py` (new), `README.md`, `CHANGELOG.md`.
+
+---
+
+## 17. OT filter (`TYPE 14`) and stock Base/Width stage (`0x40073168`) [S][L]
+
+Digitakt OS 1.54 runs its native Base/Width filter (`0x40073168`) at `0x40078088`
+**before** the per-voice TYPE dispatcher at `0x400780ba`, reading each voice's
+`Base` (`0x21`, record `+0x54`) and `Width` (`0x22`, record `+0x56`) words.
+Because OT stores `HP`/`LP` slopes (`0`/`1`) in those same slots, the native
+Base/Width stage saw `WIDTH = 0` or `1` and attenuated OT voices by ~46 dB
+before audio reached `df_ot_render`.
+
+`mod.json` now hooks `0x40078088` (`jsr df_ot_base_width` in `ot_mode.c`), which
+temporarily sets `Base = 0, Width = 127 << 8` only for `DF_OT_TYPE` voices
+during `0x40073168` and restores the live slope words immediately after. Stock
+voices are untouched. Verified in DigiEmu by `tests/ot_bus.py` (−12.04 dB on a
+1 kHz sine, matching stock `OFF`, across all `HP`/`LP` and `Q TGT` states).

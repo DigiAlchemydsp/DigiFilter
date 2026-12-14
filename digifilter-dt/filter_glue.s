@@ -8,7 +8,7 @@
 | The stock formatter is called with its arguments as
 |   (?, value<<8, char *dst)   -- value at 8(%sp), dst at 0xc(%sp)
 | and prints "OFF"/"LP"/"HP" for values 0..2 and "EQ:%d" (value-2) for 3..7.
-| We return our mode names for TYPE 8..13 and pass everything else to the stock
+| We return our mode names for TYPE 8..14 and pass everything else to the stock
 | formatter untouched.
         .balign 2
         .globl  digifilter_typefmt
@@ -17,7 +17,7 @@ digifilter_typefmt:
         asr.l   #8, %d0
         cmpi.l  #8, %d0
         blt.s   .Lstock
-        cmpi.l  #14, %d0                | 8..11 ours, 12..13 the OB-1 modes
+        cmpi.l  #15, %d0                | 8..11 ours, 12..13 the OB-1 modes
         bge.s   .Lstock
         subq.l  #8, %d0
         lsl.l   #3, %d0                 | 8-byte strides
@@ -46,6 +46,8 @@ nf_names:
         .balign 8
         .asciz  "OB2"
         .balign 8
+        .asciz  "OT"
+        .balign 8
 
 | The per-voice filter call dispatcher.
 |
@@ -55,7 +57,7 @@ nf_names:
 | Instead mod.json hooks the free 6-byte instruction just before the call,
 |        0x400780ba   add.l #0x80001a18,%d0     (buffer = 0x80001a18 + voice*0x80)
 | with a jsr here. We do that instruction's work, then, in the loop each voice,
-| point a3 at our filter only for our TYPE values (8..13); for stock types we
+| point a3 at our filter only for our TYPE values (8..14); for stock types we
 | restore the original a3 (digihealth's wrapper, or the stock function), so
 | digihealth keeps working. On entry d3 = this voice's params (byte 0 = TYPE),
 | d0 = voice<<7.
@@ -75,7 +77,7 @@ digifilter_dispatch:
         move.b  (%a1), %d1
         cmpi.b  #8, %d1
         blt.s   .Ldisp_stock
-        cmpi.b  #14, %d1                        | 8..11 ours, 12..13 the OB-1 modes
+        cmpi.b  #15, %d1                        | 8..11 ours, 12..13 the OB-1 modes
         bge.s   .Ldisp_stock
         lea     digifilter_filt, %a3            | our TYPE: run our filter (filter.c)
         bra.s   .Ldisp_out
