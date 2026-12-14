@@ -31,6 +31,7 @@ typedef int int32;
 typedef unsigned int uint32;
 
 #include "../shared/filter_tables.h"
+#include "ot_mode.h"
 
 /* the firmware's drawing primitives (OS 1.54) */
 typedef void (*fillrect_t)(void *bmp, int x0, int y0, int x1, int y1, int colour);
@@ -53,7 +54,7 @@ typedef void (*fillrect_t)(void *bmp, int x0, int y0, int x1, int y1, int colour
 /* the active track and the pattern's kit (RE_NOTES): kit + 0x20 + t*0xa2 is the
  * track's sound block, slot s a word at +0x14 + 2s. */
 #define UI_KIT (*(unsigned char *volatile *)F_4199dc44)
-#define ACTIVE_TRACK (*(int *volatile *)F_4197b6b4)
+#define ACTIVE_TRACK (*(volatile int *)F_4197b6b4)
 #define FSLOT(kit, t, s) ((int)(*(unsigned short *)((kit) + 0x20 + (t) * 0xa2 + 0x14 + 2 * (s))))
 #define FS_TYPE 0x19
 #define FS_FREQ 0x1a
@@ -91,6 +92,9 @@ typedef void (*fillrect_t)(void *bmp, int x0, int y0, int x1, int y1, int colour
 #define DESC_STRIDE 0x34
 #define DESC_NEW0 14
 #define DESC_NEW1 15
+#define PARAM_WIDGET(id, offset) (*(volatile unsigned *)(0x4197e2f8 + (id) * 84 + (offset)))
+#define WIDGET_FLAGS 0
+#define WIDGET_FORMAT 32
 #define DESC_TEMPLATE 42                 /* copy SRR's fields (it draws a dial), override the rest */
 
 static const char DF_L_HARM[] = "HARM";
@@ -392,17 +396,18 @@ static const unsigned OB4_GLYPH[17] = {
 static const unsigned OB2_GLYPH[17] = {
     0x0FFFE, 0x10001, 0x17FFD, 0x17FFD, 0x17FFD, 0x17FFD, 0x13FFD, 0x11FFD, 0x10FFD, 0x107FD, 0x103FD, 0x10381, 0x10381, 0x10381, 0x10381, 0x10381, 0x0FFFE,
 };
+/* Octatrack OT emblem (17x17 Digitakt icon frame). */
+static const unsigned OT_GLYPH[17] = {
+    0x0FFFE, 0x10001, 0x10001, 0x10001, 0x11879, 0x118FD, 0x118CD, 0x118CD, 0x118CD, 0x118CD, 0x118CD, 0x17EFD, 0x17E79, 0x10001, 0x10001, 0x10001, 0x0FFFE,
+};
 
 static void type_glyph(void *bmp, int mode)
 {
-    const unsigned *g;
+    static const unsigned *const glyphs[] = {
+        BP_GLYPH, BP2_GLYPH, COMB_GLYPH, TRASH_GLYPH, OB4_GLYPH, OB2_GLYPH, OT_GLYPH,
+    };
+    const unsigned *g = glyphs[mode == DF_OT_TYPE ? 6 : (mode >= 0 && mode < 6 ? mode : 5)];
     int r;
-    if (mode == FM_BP) g = BP_GLYPH;
-    else if (mode == FM_BP2) g = BP2_GLYPH;
-    else if (mode == FM_COMB) g = COMB_GLYPH;
-    else if (mode == FM_TRASH) g = TRASH_GLYPH;
-    else if (mode == FM_OB4) g = OB4_GLYPH;
-    else g = OB2_GLYPH;
     FILLRECT(bmp, TBX0, TBY0, TBX1, TBY1, 0);
     for (r = 0; r < 17; r++) {
         unsigned rowbits = g[r];
@@ -456,23 +461,132 @@ static int active_type(void)
     return FSLOT(kit, t, FS_TYPE) >> 8;
 }
 
-/* Write a filter parameter descriptor into a spare ('Error') descriptor entry:
- * copy the SRR descriptor's fields (so the knob draws the same round dial),
- * then set group 6, the sound slot, range 0x7f00 (0..127), step 1 and our own
- * short name. The generic knob path then draws and edits it like any stock
- * filter knob. */
+static void copy_descriptor(volatile void *dst, const volatile void *src)
+{
+    volatile unsigned *out = dst;
+    const volatile unsigned *in = src;
+    for (unsigned i = 0; i < DESC_STRIDE / sizeof(unsigned); ++i) {
+        unsigned word = in[i];
+        /* Keep the load and store separate. A ColdFire MOVE with a
+         * postincrement source can advance the base of its indexed destination. */
+        __asm__ volatile ("" : "+d"(word));
+        out[i] = word;
+    }
+}
+
+/* Filter descriptor for a spare sound slot, using the stock SRR definition. */
 static void df_desc(unsigned id, int slot, const char *name)
 {
     volatile unsigned char *d = (volatile unsigned char *)(DESC_TABLE + id * DESC_STRIDE);
-    const volatile unsigned char *t = (const volatile unsigned char *)(DESC_TABLE + DESC_TEMPLATE * DESC_STRIDE);
-    int i;
-    for (i = 0; i < DESC_STRIDE; i++)
-        d[i] = t[i];
-    *(volatile unsigned short *)(d + 2) = 6;            /* group = Filter */
+    const volatile void *t = (const volatile void *)(DESC_TABLE + DESC_TEMPLATE * DESC_STRIDE);
+    copy_descriptor(d, t);
+    *(volatile unsigned short *)(d + 2) = 6;
     *(volatile unsigned short *)(d + 6) = (unsigned short)slot;
-    *(volatile unsigned short *)(d + 14) = 0x7f00;      /* range 0..127 */
-    *(volatile unsigned short *)(d + 18) = 0x0100;      /* step 1 */
-    *(volatile unsigned *)(d + 0x30) = (unsigned)name;  /* short name */
+    *(volatile unsigned short *)(d + 14) = 0x7f00;
+    *(volatile unsigned short *)(d + 18) = 0x0100;
+    *(volatile unsigned *)(d + 0x30) = (unsigned)name;
+}
+
+static const char *ot_choice(unsigned slot, int value);
+
+static void ot_format_choice(char *out, unsigned slot, unsigned word)
+{
+    const char *label = ot_choice(slot, word >> 8);
+    while (*label)
+        *out++ = *label++;
+    *out = 0;
+}
+
+static void ot_format_slope(void *ctx, unsigned word, char *out)
+{
+    (void)ctx;
+    ot_format_choice(out, OT_HP_SLOT, word);
+}
+static void ot_format_target(void *ctx, unsigned word, char *out)
+{
+    (void)ctx;
+    ot_format_choice(out, OT_Q_TARGET_SLOT, word);
+}
+static void ot_format_env(void *ctx, unsigned word, char *out)
+{
+    (void)ctx;
+    ot_format_choice(out, OT_ENV_TARGET_SLOT, word);
+}
+static void ot_format_hold(void *ctx, unsigned word, char *out)
+{
+    (void)ctx;
+    ot_format_choice(out, OT_HOLD_SLOT, word);
+}
+
+static void ot_page_setup(int enabled)
+{
+    static const struct {
+        unsigned id, max;
+        const char *label, *name;
+        void (*format)(void *, unsigned, char *);
+    } knobs[] = {
+        {38, 127, "DPTH", "Filter Envelope Depth", 0},
+        {37, 127, "DIST", "Filter Distortion", (void (*)(void *, unsigned, char *))0x4005f8ce},
+        {30, 127, "BASE", "Filter Base", (void (*)(void *, unsigned, char *))0x4005f8ce},
+        {31, 127, "WDTH", "Filter Width", (void (*)(void *, unsigned, char *))0x4005f8ce},
+        {36, 127, "Q", "Filter Resonance", (void (*)(void *, unsigned, char *))0x4005f8ce},
+        {40, 1, "HP", "High-pass Slope", ot_format_slope},
+        {41, 1, "LP", "Low-pass Slope", ot_format_slope},
+        {39, 3, "Q TGT", "Resonance Target", ot_format_target},
+        {11, 1, "ENV", "Envelope Target", ot_format_env},
+        {12, 1, "HOLD", "Filter Envelope Hold", ot_format_hold},
+    };
+    enum { COUNT = sizeof(knobs) / sizeof(knobs[0]) };
+    static const unsigned page1[8] = {34, 35, 38, 37, 30, 31, 33, 36};
+    static const unsigned page2[8] = {40, 41, 39, 42, 11, 12, 0, 43};
+    static unsigned old[COUNT][DESC_STRIDE / sizeof(unsigned)];
+    static unsigned old_widget[COUNT], old_format[COUNT];
+    static unsigned old_page1[8];
+    static int active;
+    volatile unsigned *p1 = (volatile unsigned *)(LAYOUT_TABLE + FLTR_KIND * LAYOUT_STRIDE + 8);
+
+    if (active != enabled) {
+        for (unsigned i = 0; i < COUNT; ++i) {
+            unsigned id = knobs[i].id;
+            volatile unsigned *d = (volatile unsigned *)(DESC_TABLE + id * DESC_STRIDE);
+            if (enabled) {
+                copy_descriptor(old[i], d);
+                old_widget[i] = PARAM_WIDGET(id, WIDGET_FLAGS);
+                old_format[i] = PARAM_WIDGET(id, WIDGET_FORMAT);
+                if (knobs[i].format)
+                    PARAM_WIDGET(id, WIDGET_FORMAT) = (unsigned)knobs[i].format;
+                if (id == 11 || id == 12)
+                    df_desc(id, id == 11 ? OT_ENV_TARGET_SLOT : OT_HOLD_SLOT, knobs[i].label);
+                *(volatile unsigned *)(d + 0x28 / sizeof(unsigned)) = (unsigned)knobs[i].name;
+                *(volatile unsigned *)(d + 0x30 / sizeof(unsigned)) = (unsigned)knobs[i].label;
+                if (knobs[i].max < 127) {
+                    *(volatile unsigned short *)((volatile unsigned char *)d + 14) = (unsigned short)(knobs[i].max << 8);
+                    *(volatile unsigned short *)((volatile unsigned char *)d + 18) = 0;
+                    d[5] = 1;                       /* the stock ROUT list parameter */
+                    PARAM_WIDGET(id, WIDGET_FLAGS) = PARAM_WIDGET(43, WIDGET_FLAGS);
+                }
+            } else {
+                copy_descriptor(d, old[i]);
+                PARAM_WIDGET(id, WIDGET_FLAGS) = old_widget[i];
+                PARAM_WIDGET(id, WIDGET_FORMAT) = old_format[i];
+            }
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            if (enabled)
+                old_page1[i] = p1[i];
+            else
+                p1[i] = old_page1[i];
+        }
+        active = enabled;
+    }
+    if (enabled) {
+        for (unsigned i = 0; i < 8; ++i) {
+            if (p1[i] != page1[i])
+                p1[i] = page1[i];
+            if (LAYOUT_IDS[i] != page2[i])
+                LAYOUT_IDS[i] = page2[i];
+        }
+    }
 }
 
 /* The second FLTR page (kind 7) for COMB/TRASH: add the comb's Harmonics and
@@ -490,19 +604,20 @@ static void page2_setup(void)
 {
     static const unsigned stock[8] = { 39, 0, 0, 42, 40, 41, 0, 43 };
     static const unsigned combm[8] = { 39, 0, 14, 42, 40, 41, 15, 43 };
-    static unsigned char orig[2][DESC_STRIDE];
+    static unsigned orig[2][DESC_STRIDE / sizeof(unsigned)];
     static int init, last = -1;
     int ty = active_type(), comb = ty == FM_FIRST_TYPE + FM_COMB ||
                                     ty == FM_FIRST_TYPE + FM_TRASH;
     const unsigned *m = comb ? combm : stock;
     int i;
+    ot_page_setup(ty == DF_OT_TYPE);
+    if (ty == DF_OT_TYPE)
+        return;
     if (!init) {
         init = 1;
         for (i = 0; i < 2; i++) {
-            const volatile unsigned char *s = (const volatile unsigned char *)(DESC_TABLE + (DESC_NEW0 + i) * DESC_STRIDE);
-            int j;
-            for (j = 0; j < DESC_STRIDE; j++)
-                orig[i][j] = s[j];
+            const volatile void *descriptor = (const volatile void *)(DESC_TABLE + (DESC_NEW0 + i) * DESC_STRIDE);
+            copy_descriptor(orig[i], descriptor);
         }
     }
     if (comb != last) {                          /* only rewrite on a state change */
@@ -512,10 +627,8 @@ static void page2_setup(void)
             df_desc(DESC_NEW1, FS_DAMP, DF_L_DAMP);
         } else {
             for (i = 0; i < 2; i++) {
-                volatile unsigned char *d = (volatile unsigned char *)(DESC_TABLE + (DESC_NEW0 + i) * DESC_STRIDE);
-                int j;
-                for (j = 0; j < DESC_STRIDE; j++)
-                    d[j] = orig[i][j];
+                volatile void *descriptor = (volatile void *)(DESC_TABLE + (DESC_NEW0 + i) * DESC_STRIDE);
+                copy_descriptor(descriptor, orig[i]);
             }
         }
     }
@@ -524,8 +637,19 @@ static void page2_setup(void)
             LAYOUT_IDS[i] = m[i];
 }
 
-void digifilter_page2_sync(void)
+static void *ui_controller;
+static unsigned ui_ticks;
+static struct {
+    const unsigned char *kit;
+    int track, kind, encoder;
+    unsigned fraction;
+    unsigned updated;
+} ot_edit;
+
+void digifilter_page2_sync(void *ctrl)
 {
+    ui_controller = ctrl;
+    ++ui_ticks;
     page2_setup();
 }
 
@@ -537,6 +661,35 @@ static int view_kind(void *view)
     if (!v || i < 0 || i >= e - v)
         return -1;
     return v[i];
+}
+
+/* This vtable entry is the inner FLTR renderer. The outer drawView remains
+ * owned by core. OT's layout has no stock ADSR or frequency graph, so use
+ * the stock eight-knob renderer for both OT pages. */
+void df_filter_page_draw(void *view, void *bmp)
+{
+    page2_setup();
+    int kind = view_kind(view);
+    if ((kind == FLTR_KIND || kind == FLTR2_KIND) && active_type() == DF_OT_TYPE) {
+        unsigned char *kit = UI_KIT;
+        int track = ACTIVE_TRACK;
+        volatile unsigned short *sound = (kit && track >= 0 && track < 8)
+            ? (volatile unsigned short *)(kit + 0x34 + track * 0xa2) : 0;
+        unsigned short base_saved = 0, width_saved = 0;
+        if (sound && kind == FLTR_KIND) {
+            base_saved = sound[OT_BASE_SLOT];
+            width_saved = sound[OT_WIDTH_SLOT];
+            sound[OT_BASE_SLOT] = base_saved & 0xff00;
+            sound[OT_WIDTH_SLOT] = width_saved & 0xff00;
+        }
+        ((void (*)(void *, void *))0x40031802)(view, bmp);
+        if (sound && kind == FLTR_KIND) {
+            sound[OT_BASE_SLOT] = base_saved;
+            sound[OT_WIDTH_SLOT] = width_saved;
+        }
+    } else {
+        ((void (*)(void *, void *))0x400379ca)(view, bmp);
+    }
 }
 
 /* The track-parameter page view in the controller's list (drawAll iterates the
@@ -553,7 +706,7 @@ static void *page_view(void *ctrl, int *kind)
     sent = CTRL_SENTINEL(ctrl);
     for (node = CTRL_HEAD(ctrl); node && node != sent; node = NODE_NEXT(node)) {
         void *view = NODE_VIEW(node);
-        int k = view ? view_kind(view) : -1;
+        int k = view && *(const unsigned *)view == 0x40184590 ? view_kind(view) : -1;
         if (k == FLTR_KIND || k == FLTR2_KIND) {
             if (kind)
                 *kind = k;
@@ -608,6 +761,199 @@ static void draw_dial(void *bmp, int cx, int cy, int v)
     }
 }
 
+static const unsigned char ot_slots[2][8] = {
+    {OT_ATK_SLOT, OT_DEC_SLOT, OT_DEPTH_SLOT, OT_DIST_SLOT, OT_BASE_SLOT, OT_WIDTH_SLOT, 0, OT_Q_SLOT},
+    {OT_HP_SLOT, OT_LP_SLOT, OT_Q_TARGET_SLOT, 0, OT_ENV_TARGET_SLOT, OT_HOLD_SLOT, 0, 0},
+};
+
+static void ot_store(volatile unsigned short *sound, int track, unsigned slot, unsigned word)
+{
+    sound[slot] = (unsigned short)word;
+    ((void (*)(int,int,int))0x400771e8)(word, track, slot);
+}
+
+/* Filter words are shared with stock. Keep a separate live copy of each
+ * mode's settings while the kit is being edited. A loaded OT Sound only
+ * contains the OT words, so its first stock selection uses stock defaults. */
+enum { FILTER_WORDS = 0x23 - OT_BASE_SLOT + 1 };
+static struct {
+    unsigned short stock[FILTER_WORDS], ot[FILTER_WORDS];
+    unsigned char stock_valid, ot_valid;
+} filter_banks[8];
+static const unsigned char *filter_bank_kit;
+
+static void ot_bank_select(const unsigned char *kit)
+{
+    if (filter_bank_kit == kit)
+        return;
+    filter_bank_kit = kit;
+    for (int i = 0; i < 8; ++i) {
+        filter_banks[i].stock_valid = 0;
+        filter_banks[i].ot_valid = 0;
+    }
+}
+
+static void ot_switch(volatile unsigned short *sound, int track, int entering)
+{
+    static const unsigned short stock_defaults[FILTER_WORDS] = {
+        127 << 8, 0, 64 << 8, 0, 64 << 8, 0, 64 << 8, 0, 127 << 8, 0
+    };
+    static const unsigned short open_ot[FILTER_WORDS] = {
+        2, (127 << 8) | 1, 64 << 8, 0, 64 << 8, 0, 0, 0, 0, 3 << 8
+    };
+    unsigned short *save = entering ? filter_banks[track].stock : filter_banks[track].ot;
+    const unsigned short *load = entering ? filter_banks[track].ot : filter_banks[track].stock;
+    int loaded = entering ? filter_banks[track].ot_valid : filter_banks[track].stock_valid;
+    for (unsigned i = 0; i < FILTER_WORDS; ++i)
+        save[i] = sound[OT_BASE_SLOT + i];
+    if (!loaded)
+        load = entering ? open_ot : stock_defaults;
+    for (unsigned i = 0; i < FILTER_WORDS; ++i) {
+        unsigned word = load[i];
+        if (entering && !loaded && (i == OT_ATK_SLOT - OT_BASE_SLOT || i == OT_DEC_SLOT - OT_BASE_SLOT))
+            word = save[i];
+        ot_store(sound, track, OT_BASE_SLOT + i, word);
+    }
+    if (entering)
+        filter_banks[track].stock_valid = 1;
+    else
+        filter_banks[track].ot_valid = 1;
+}
+
+int df_ot_encoder(void *brain, void *event)
+{
+    typedef void (*native_encoder_t)(void *, void *);
+    const native_encoder_t native_encoder = (native_encoder_t)0x40008550;
+    int kind, track = ACTIVE_TRACK;
+    void *ctrl = ui_controller;
+    unsigned char *kit = UI_KIT;
+    if (!kit || track < 0 || track >= 8 || !page_view(ctrl, &kind))
+        return 0;
+
+    unsigned encoder = *(const unsigned *)((const char *)event + 12) - 1;
+    int delta = *(const int *)((const char *)event + 16);
+    if (encoder >= 8 || !delta)
+        return 0;
+
+    volatile unsigned short *sound = (volatile unsigned short *)(kit + 0x34 + track * 0xa2);
+    int page = kind == FLTR2_KIND;
+    int type = sound[FS_TYPE] >> 8;
+    ot_bank_select(kit);
+    if (!page && encoder == 6) {
+        native_encoder(brain, event);
+        int entering = sound[FS_TYPE] >> 8 == DF_OT_TYPE;
+        if (entering != (type == DF_OT_TYPE))
+            ot_switch(sound, track, entering);
+        ot_edit.kit = 0;
+        return 1;
+    }
+    if (type != DF_OT_TYPE)
+        return 0;
+
+    unsigned slot = ot_slots[page][encoder];
+    if (!slot) {
+        ot_edit.kit = 0;
+        return 0;
+    }
+    if (kit != ot_edit.kit || track != ot_edit.track || kind != ot_edit.kind ||
+        (int)encoder != ot_edit.encoder || ui_ticks - ot_edit.updated >= 24) {
+        ot_edit.fraction = 0;
+    }
+    ot_edit.kit = kit;
+    ot_edit.track = track;
+    ot_edit.kind = kind;
+    ot_edit.encoder = (int)encoder;
+    ot_edit.updated = ui_ticks;
+
+    if (!page) {
+        /* Preserve stock acceleration, fine adjustment and the UI edit state.
+         * BASE/WIDTH also carry the setup flags in their fractional bytes. */
+        int donor = slot == OT_BASE_SLOT || slot == OT_WIDTH_SLOT;
+        unsigned flags = sound[slot] & 255;
+        if (donor)
+            sound[slot] = (unsigned short)((sound[slot] & 0xff00) | ot_edit.fraction);
+        native_encoder(brain, event);
+        if (donor) {
+            ot_edit.fraction = sound[slot] & 255;
+            sound[slot] = (unsigned short)((sound[slot] & 0xff00) | flags);
+        }
+    } else {
+        /* Require 3 detents (12 counts) on Q TGT so it isn't touchy. */
+        if (slot == OT_Q_TARGET_SLOT) {
+            static int q_acc;
+            q_acc += delta;
+            if (q_acc >= 12 || q_acc <= -12) {
+                int cur = (sound[slot] >> 8) & 3;
+                int next = clampi(cur + (q_acc > 0 ? 1 : -1), 0, 3);
+                q_acc = 0;
+                if (next != cur)
+                    ot_store(sound, track, slot, (unsigned short)(next << 8));
+            }
+        } else {
+            native_encoder(brain, event);
+            if (slot == OT_ENV_TARGET_SLOT || slot == OT_HOLD_SLOT) {
+                unsigned donor = slot == OT_ENV_TARGET_SLOT ? OT_BASE_SLOT : OT_WIDTH_SLOT;
+                sound[donor] = (unsigned short)((sound[donor] & 0xff00) | (1 + !!(sound[slot] >> 8)));
+            }
+        }
+    }
+    *((unsigned char *)ctrl + 0x20) = 1;
+    return 1;
+}
+
+static void ot_centered_text(void *bmp, int x, int y, const char *format, int number, const char *label)
+{
+    typedef void (*text_t)(void *, const void *, int, int, int, const char *, ...);
+    const text_t text = (text_t)0x400c27e8;
+    const void *stock_font = (const void *)0x4208dc70;
+    if (label)
+        text(bmp, stock_font, x, y, 2, "%s", label);
+    else
+        text(bmp, stock_font, x, y, 2, format, number);
+}
+
+static const char *ot_choice(unsigned slot, int value)
+{
+    static const char *const targets[] = {"OFF", "HP", "LP", "BOTH"};
+    switch (slot) {
+    case OT_ENV_TARGET_SLOT: return value ? "WDTH" : "BASE";
+    case OT_HOLD_SLOT: return value ? "ON" : "OFF";
+    case OT_Q_TARGET_SLOT: return targets[value & 3];
+    case OT_HP_SLOT:
+    case OT_LP_SLOT: return value ? "24" : "12";
+    default: return 0;
+    }
+}
+
+/* Match the native SRR route selector's stacked, centred value treatment. */
+static void ot_setup_choice(void *bmp, int x, int y, unsigned slot)
+{
+    const char *label = ot_choice(slot, comb_val(slot));
+    const char *name;
+    switch (slot) {
+    case OT_HP_SLOT: name = "HP"; break;
+    case OT_LP_SLOT: name = "LP"; break;
+    case OT_Q_TARGET_SLOT: name = "Q TGT"; break;
+    case OT_ENV_TARGET_SLOT: name = "ENV"; break;
+    default: name = "HOLD"; break;
+    }
+    FILLRECT(bmp, x - 11, y - 7, x + 11, y - 1, 0);
+    ot_centered_text(bmp, x, y - 7, 0, 0, name);
+    FILLRECT(bmp, x - 10, y, x + 10, y + 16, 0);
+    if (slot == OT_HP_SLOT || slot == OT_LP_SLOT) {
+        ot_centered_text(bmp, x, y + 9, 0, 0, label);
+        ot_centered_text(bmp, x, y + 2, 0, 0, "dB");
+    } else if (slot == OT_HOLD_SLOT) {
+        /* Stock Digitakt LFO.T toggle switch glyph (KNOB_GFX at 0x4000f2bc). */
+        void (*draw_knob)(void *, int, int, int, int, void *, int, int) =
+            (void (*)(void *, int, int, int, int, void *, int, int))0x4000f2bc;
+        int on = comb_val(slot) != 0;
+        draw_knob(0, 24, on << 8, 0, 0, bmp, x - 10, y);
+    } else {
+        ot_centered_text(bmp, x, y + 6, 0, 0, label);
+    }
+}
+
 /* core's ev_draw handler: the frame (stock curve included) is already drawn, so
  * paint ours over it when the FLTR page is up and the active track uses a mode.
  * (bmp, ctrl): ctrl is the view controller drawAll walks. */
@@ -617,6 +963,18 @@ void digifilter_draw(void *bmp, void *ctrl)
     int kind = -1, mode, fi, qi, x;
     if (!bmp || !page_view(ctrl, &kind))
         return;
+    if (active_type() == DF_OT_TYPE) {
+        if (kind == FLTR_KIND)
+            type_glyph(bmp, DF_OT_TYPE);
+        else {
+            ot_setup_choice(bmp, 33, 34, OT_HP_SLOT);
+            ot_setup_choice(bmp, 59, 34, OT_LP_SLOT);
+            ot_setup_choice(bmp, 85, 34, OT_Q_TARGET_SLOT);
+            ot_setup_choice(bmp, 33, 7, OT_ENV_TARGET_SLOT);
+            ot_setup_choice(bmp, 59, 7, OT_HOLD_SLOT);
+        }
+        return;
+    }
     if (!read_track(&mode, &fi, &qi))
         return;
     if (kind == FLTR2_KIND) {

@@ -1,11 +1,11 @@
 {
  "id": "digifilter",
- "version": "1.3",
+ "version": "1.4",
  "title": "Digi Filter",
  "category": "Sound",
  "author": "Digital Alchemy DSP",
  "license": "GPL-2.0-or-later",
- "description": "Adds per-track filter modes to the Digitakt mk1 (OS 1.54) on top of the stock LP/HP/EQ, using each track's own FREQ, RESO and filter envelope: BP (band pass), BP2 (a wider band pass), COMB and TRASH (two combs), and OB4/OB2 (the Oberheim OB-1's ladder, its 4-pole output and its 2-pole one: docs/ob1.md). Widens the Filter Type range to 13 and renames the new values, runs the extra DSP at the per-voice filter call (site 0x400780ba -> digifilter_dispatch), and overpaints the FLTR page's FREQ/RES response curve and 17x17 TYPE-box icon for the new modes from a core ev_draw handler (digifilter_draw). Stock TYPE values tail-call the stock filter and keep the stock curve. While COMB/TRASH is selected the RESO/GAIN knob is the comb feedback (0..127) and the second FLTR page's free C/G encoders add Harmonics/Damping controls (labelled HARM/DAMP), alongside the stock Base/Width/Env Delay/SRR knobs which keep working. See digifilter-dt/README.md.",
+ "description": "Adds per-track filter modes to the Digitakt mk1 (OS 1.54) on top of the stock LP/HP/EQ, using each track's own FREQ, RESO and filter envelope: BP (band pass), BP2 (a wider band pass), COMB and TRASH (two combs), OB4/OB2 (Oberheim OB-1 4-pole/2-pole ladder), and OT (Octatrack-style dual 12/24 dB HP+LP filter with resonance target, envelope target/hold, and soft-clipping DIST at TYPE 14). See digifilter-dt/README.md.",
  "device": "digitakt-mk1",
  "os": "1.54",
  "sources": [
@@ -14,14 +14,17 @@
   "../shared/ob1_vcf.c",
   "../shared/filter_dsp.s",
   "filter_glue.s",
-  "filter_ui.c"
+  "filter_ui.c",
+  "ot_mode.c",
+  "../shared/ot_filter.c",
+  "../shared/ot_filter_dsp.s"
  ],
  "sites": [
   {
    "addr": "0x401aa75c",
    "stock": "00000700",
    "op": "bytes",
-   "new": "00000d00",
+   "new": "00000e00",
    "kind": "data"
   },
   {
@@ -31,10 +34,28 @@
    "target": "digifilter_typefmt"
   },
   {
+   "addr": "0x401845a0",
+   "stock": "400379ca",
+   "op": "ptr",
+   "target": "df_filter_page_draw"
+  },
+  {
    "addr": "0x400780ba",
    "stock": "068080001a18",
    "op": "jsr",
    "target": "digifilter_dispatch"
+  },
+  {
+   "addr": "0x40078088",
+   "stock": "4eb940073168",
+   "op": "jsr",
+   "target": "df_ot_base_width"
+  },
+  {
+   "addr": "0x40078096",
+   "stock": "4eb940073304",
+   "op": "jsr",
+   "target": "df_ot_envelopes"
   }
  ],
  "subscribe": [
@@ -47,6 +68,11 @@
    "event": "ev_draw",
    "fn": "digifilter_draw",
    "order": 40
+  },
+  {
+   "event": "ev_enc",
+   "fn": "df_ot_encoder",
+   "order": 50
   }
  ],
  "requires": [

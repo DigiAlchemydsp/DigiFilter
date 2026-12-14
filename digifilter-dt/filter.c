@@ -31,6 +31,7 @@
 
 #include "../shared/df_dsp.h"
 #include "../shared/ob1_vcf.h"
+#include "ot_mode.h"
 
 /* ---- firmware (OS 1.54) ---- */
 #define UI_KIT (*(unsigned char *volatile *)F_4199dc44)  /* the kit of the pattern being edited */
@@ -139,6 +140,8 @@ static void df_persist(void)
         return;
     for (t = 0; t < 8; t++) {
         unsigned char *b = SOUND(kit, t) + 0x14;
+        if (FSLOT(kit, t, FS_TYPE) == DF_OT_TYPE << 8)
+            continue;
         for (i = 0; i < 2; i++) {
             volatile unsigned short *sp = (volatile unsigned short *)(b + 2 * spare[i]);
             volatile unsigned short *dc = (volatile unsigned short *)(b + 2 * donor[i]);
@@ -253,11 +256,16 @@ int digifilter_filt(unsigned char *params, int *buf, int active, int voice)
     (void)active;
     if (voice >= 0 && voice < 8) {
         int type = params[0];
+        if (type == DF_OT_TYPE) {
+            df_ot_render(params, buf, voice, prev_filt_type[voice] != type);
+            prev_filt_type[voice] = type;
+            return 1;
+        }
         int m = type - FM_FIRST_TYPE, ob = type - OB_FIRST_TYPE;
         if (ob >= 0 && ob < OB_NTYPES) {
             /* OB4/OB2: the same cutoff (FREQ + the filter envelope) and RESO (0..127) as the combs read */
             if (prev_filt_type[voice] != type) {
-                if (prev_filt_type[voice] < OB_FIRST_TYPE)
+                if (prev_filt_type[voice] < OB_FIRST_TYPE || prev_filt_type[voice] >= OB_FIRST_TYPE + OB_NTYPES)
                     ob1_vcf_reset(voice);
                 prev_filt_type[voice] = type;
             }
@@ -297,6 +305,8 @@ int digifilter_filt(unsigned char *params, int *buf, int active, int voice)
                 div = (m == FM_COMB) ? 1 : 2;
                 df_comb_run(buf, 32, fi, fb, voice, div, hdiv, damp);
             }
+            for (int i = 0; i < 32; ++i)
+                buf[i] >>= 2;
             return 1;
         }
     }
@@ -315,14 +325,14 @@ void digifilter_voice(int v, int32 *buf, int frames)
 }
 
 /* filter_ui.c: re-map the second FLTR page (kind 7) for COMB/TRASH. */
-extern void digifilter_page2_sync(void);
+extern void digifilter_page2_sync(void *ctrl);
 
 /* Every UI frame: pick up the pattern's settings and keep the second FLTR
  * page's controls (the free C/G encoders) in step with the active track. */
 void digifilter_tick(void *ctrl)
 {
-    (void)ctrl;
     commit();
-    digifilter_page2_sync();
+    digifilter_page2_sync(ctrl);
+    df_ot_sync_knobs(UI_KIT);
     df_persist();
 }
